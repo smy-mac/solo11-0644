@@ -69,3 +69,7 @@ python3 -B tools/verify_baseline.py --report-dir /tmp/aubp-report
 验证用标准库编译及测试工具。所有编译结果和工作负载文件进入临时目录。基线运行一轮预热和三轮实测，每轮两个工作进程同时放行。每进程生成 3 份各 64 单元的流，完成起始码编码、两向转封装及解码发布。高填充流的第 i 个单元重复 `00 00 (i mod 4)`。低填充及混合流按 `674913 + 100 × 工作进程序号 + 组序号` 初始化独立随机源。长组轮换 8192、8193、32767 位，短组轮换 0、1、7、8、255 位并交错引用两个版本。三组的最大读块分别为 4093、16384、257 字节。独立位数组解释器在计时外检查各产物的确切字节、字段、位串和摘要。
 
 吞吐量取三轮中位数，每轮以 384 个完成单元除以从公共放行到最后一次解码发布的墙钟时间。RSS 由控制器对指定工作 PID 的 `wait4` 获取，Linux 原值为 KiB，Darwin 字节换算为 KiB，取六个实测工作 PID 的最大单值。报告末行是 `systems-baseline-v1` JSON，内含测试全文、各轮数据、环境与测量。可选报告目录保存该行和 SHA-256。镜像和宿主可从实际执行环境通过 `BASELINE_IMAGE`、`BASELINE_IMAGE_DIGEST` 和 `BASELINE_HOST_PLATFORM` 传入，缺失记为 `unknown`。
+
+`tests/test_handoff_regression.py` 随同一 discover 套件运行，覆盖种子 674913 的 `high`/`low`/`mixed` 两组工作进程序号、4093/16384/257 读取块下的 AUS1→AUL1→AUR1 库交接（AUL1 与独立 oracle 的冻结布局逐字节一致、恢复 AUR1 与原始录制逐字节一致、计数/有效位/摘要一致），以及“先合法记录后畸形记录”的非法填充、EOF 悬空填充、CRC 与位尾同错（首错为 CRC）、CRC 正确但参数版本缺失四类对照（首错类别与自魔数起算的零基物理偏移固定）、接收器同步交付与零交付、首错粘滞与 `reset` 复用、分块等价和发布重跑/复读/旧目标保留。
+
+`tools/cpu_handoff.py` 复现交接链 CPU 对照：用独立 oracle 预先制作同一批种子 AUS1，每版预热一轮、实测三轮，对每组两个样本各串行三次完整库交接（本次转封装的 AUL1 字节直接作为本次 decode 输入），以当前进程 `time.process_time` 的毫秒中位数报告；生成、导入和独立字节比对在计时外。测量冻结版时用 `git worktree add` 取出基线提交并传 `--root <冻结工作树>`，例如 `python3 -B tools/cpu_handoff.py --root /tmp/frozen-wt --tag frozen --json-out frozen.json`，再与默认 `/workspace` 的结果按组比较比值（验收门限 `high` ≤ 冻结值 85%、`low` ≤ 50%，`mixed` 以字节和回执对照为准）。

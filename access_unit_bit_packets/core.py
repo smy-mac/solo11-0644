@@ -1,9 +1,16 @@
-"""Bounded AUR1/AUL1/AUS1 stream parser and record framing."""
+"""Bounded AUR1/AUL1/AUS1 stream parser and record framing.
+
+The parser is a streaming frame pump.  Incoming chunks are appended to a
+single bounded input queue; complete frames are sliced out of it with bulk
+bytes/struct operations.  Only the AUS1 de-stuffing scan is byte-at-a-time
+(stateful), and even that runs as a tight local loop with a per-record
+coordinate map.  All validation order, error categories and zero-based
+physical offsets are kept identical to the reference byte machine.
+"""
 
 import hashlib
 import struct
 import zlib
-from array import array
 from dataclasses import dataclass
 
 BLOCK = 16 * 1024
@@ -42,23 +49,33 @@ class Record:
     def frame(self, form, remaining=STREAM_LIMIT):
         if form == 'raw':
             size = len(self.raw)
-        elif form == 'length':
-            size = 4 + len(self.expanded)
-        elif form == 'start':
-            size = 3 + sum(1 for _ in stuffing(self.expanded))
-        else:
-            raise ValueError(form)
-        if size > remaining:
-            raise PacketError('output_budget', self.offset)
-        if form == 'raw':
+            if size > remaining:
+                raise PacketError('output_budget', self.offset)
             return self.raw
         if form == 'length':
+            size = 4 + len(self.expanded)
+            if size > remaining:
+                raise PacketError('output_budget', self.offset)
             return U32.pack(len(self.expanded)) + self.expanded
-        return START + bytes(stuffing(self.expanded))
+        if form == 'start':
+            stuffed = bytes(stuffing(self.expanded))
+            size = 3 + len(stuffed)
+            if size > remaining:
+                raise PacketError('output_budget', self.offset)
+            return START + stuffed
+        raise ValueError(form)
 
 
 class Session:
     """Feed arbitrary contiguous byte chunks, then signal EOF with finish()."""
+
+    P_MAGIC = 'magic'
+    P_LENPREF = 'lenpref'
+    P_DELIM = 'delim'
+    P_RAW = 'raw'
+    P_LENBODY = 'lenbody'
+    P_STARTBODY = 'startbody'
+    P_DONE = 'done'
 
     def __init__(self, receiver=None, *, allowed=('raw', 'length', 'start')):
         self.allowed = frozenset(allowed)
@@ -77,16 +94,25 @@ class Session:
         self.versions = {}
         self.closures = {}
         self.digest = hashlib.sha256(MAGIC['raw'])
-        self.prefix = bytearray()
-        self._new_body()
+        # Unconsumed physical input queue; self.offset is the absolute
+        # zero-based coordinate of self._in[0].
+        self._in = bytearray()
+        self._fed = 0
+        self.phase = self.P_MAGIC
+        self.declared = None
+        self.prefix_abs = 0
+        self._begin_start_scan()
 
-    def _new_body(self):
-        self.body = bytearray()
-        self.positions = array('I')
-        self.declared = self.expected = None
-        self.zeros = self.physical = 0
-        self.escape = False
-        self.in_body = self.form == 'raw'
+    def _begin_start_scan(self):
+        # State of the in-progress stuffed AUS1 body (bounded by one record).
+        self._sbody = bytearray()
+        self._scoords = []
+        self._sz = 0
+        self._sesc = False
+        self._sphys = 0
+        self._sexp = None
+        self._sheader = None
+        self._ssi = 0
 
     def abort(self, category, offset=None):
         if self.error is None:
@@ -111,13 +137,14 @@ class Session:
     def feed(self, data):
         self._enter()
         try:
-            with memoryview(data).cast('B') as chunk:
-                for byte in chunk:
-                    if self.offset == STREAM_LIMIT:
-                        self.abort('input_budget')
-                    position = self.offset
-                    self.offset += 1
-                    self._byte(byte, position)
+            self._in.extend(data)
+            self._fed += len(data)
+            # Input budget is checked byte-first in the reference machine;
+            # the cap is an absolute stream coordinate, so the first byte at
+            # position STREAM_LIMIT is the first over-budget byte.
+            if self._fed > STREAM_LIMIT:
+                self.abort('input_budget', STREAM_LIMIT)
+            self._pump()
         except BaseException:
             if self.error is None:
                 self.error = PacketError('input', self.offset)
@@ -129,190 +156,312 @@ class Session:
         self._enter()
         try:
             if not self.ended:
-                self.abort('truncated')
+                # Physical truncation is judged at real EOF and reports the
+                # number of physical bytes supplied (including a dangling 03).
+                self.abort('truncated', self._fed)
             self.finished = True
             return dict(definitions=self.definitions, units=self.units,
                         bits=self.bits, sha256=self.digest.hexdigest())
         finally:
             self._busy = False
 
-    def _byte(self, byte, position):
-        if self.ended:
-            self.abort('trailing', position)
-        if self.form is None:
-            self.prefix.append(byte)
-            matches = [form for form in self.allowed if MAGIC[form].startswith(self.prefix)]
-            if not matches:
-                self.abort('magic', position)
-            if len(self.prefix) == 4:
-                self.form = matches[0]
-                self.prefix.clear()
-                self.in_body = self.form == 'raw'
-            return
-        if not self.in_body:
-            self._frame_prefix(byte, position)
-            return
-        if self.form == 'start':
-            if self.physical == 2 * BODY_LIMIT:
-                self.abort('physical_budget', position)
-            self.physical += 1
-            if self.escape:
-                if byte > 3:
-                    self.abort('stuffing', position)
-                self.escape = False
-            elif self.zeros == 2 and byte <= 3:
-                if byte != 3:
-                    self.abort('stuffing', position)
-                self.escape = True
-                self.zeros = 0
+    def _drop(self, count):
+        del self._in[:count]
+        self.offset += count
+
+    # ------------------------------------------------------------------ pump
+
+    def _pump(self):
+        while True:
+            phase = self.phase
+            if phase == self.P_MAGIC:
+                if not self._pump_magic():
+                    return
+            elif phase == self.P_LENPREF:
+                if not self._pump_lenpref():
+                    return
+            elif phase == self.P_DELIM:
+                if not self._pump_delim():
+                    return
+            elif phase == self.P_RAW:
+                if not self._pump_flat('raw'):
+                    return
+            elif phase == self.P_LENBODY:
+                if not self._pump_flat('length'):
+                    return
+            elif phase == self.P_STARTBODY:
+                if not self._pump_start():
+                    return
+            else:  # P_DONE
+                if self._in:
+                    self.abort('trailing', self.offset)
                 return
-            self.zeros = self.zeros + 1 if byte == 0 else 0
-        self.body.append(byte)
-        self.positions.append(position)
-        size = len(self.body)
-        header = HEAD.get(self.body[0])
-        if header is None:
-            self.abort('tag', position)
-        if size == 1 and self.declared is not None and self.declared < header + 4:
-            self.abort('length', self.positions[0] - 4)
-        if size == header:
-            self._body_size()
-        if size == self.expected:
-            self._commit()
-            self._new_body()
 
-    def _frame_prefix(self, byte, position):
-        if self.form == 'start':
-            index = len(self.prefix)
-            if byte != START[index]:
-                self.abort('delimiter', position)
-            self.prefix.append(byte)
-            complete = len(self.prefix) == 3
+    def _pump_magic(self):
+        buf = self._in
+        available = min(len(buf), 4)
+        for i in range(available):
+            prefix = bytes(buf[:i + 1])
+            for form in self.allowed:
+                if MAGIC[form].startswith(prefix):
+                    break
+            else:
+                self.abort('magic', self.offset + i)
+        if len(buf) < 4:
+            return False
+        magic = bytes(buf[:4])
+        for form in self.allowed:
+            if MAGIC[form] == magic:
+                self.form = form
+                break
         else:
-            self.prefix.append(byte)
-            complete = len(self.prefix) == 4
-            if complete:
-                self.declared = U32.unpack(self.prefix)[0]
-                if not 13 <= self.declared <= BODY_LIMIT:
-                    self.abort('length', position - 3)
-        if complete:
-            self.prefix.clear()
-            self.in_body = True
+            self.abort('magic', self.offset + 3)
+        self._drop(4)
+        if self.form == 'raw':
+            self.phase = self.P_RAW
+        elif self.form == 'length':
+            self.phase = self.P_LENPREF
+        else:
+            self.phase = self.P_DELIM
+        return True
 
-    def _body_size(self):
-        tag = self.body[0]
-        header = HEAD[tag]
-        metadata = payload = 0
+    def _pump_lenpref(self):
+        buf = self._in
+        if len(buf) < 4:
+            return False
+        prefix_abs = self.offset
+        declared = U32.unpack_from(buf, 0)[0]
+        if not 13 <= declared <= BODY_LIMIT:
+            self.abort('length', prefix_abs)
+        self.declared = declared
+        self.prefix_abs = prefix_abs
+        self._drop(4)
+        self.phase = self.P_LENBODY
+        return True
+
+    def _pump_delim(self):
+        buf = self._in
+        available = min(len(buf), 3)
+        for i in range(available):
+            if buf[i] != START[i]:
+                self.abort('delimiter', self.offset + i)
+        if len(buf) < 3:
+            return False
+        self._drop(3)
+        self._begin_start_scan()
+        self.phase = self.P_STARTBODY
+        return True
+
+    def _measure(self, body, header, form, at):
+        """Fixed-header length/budget checks; mirrors _body_size ordering."""
+        tag = body[0]
+        metadata = 0
         if tag != 127:
             field = 9 if tag == 1 else 14
-            metadata = struct.unpack_from('<H', self.body, field)[0]
+            metadata = struct.unpack_from('<H', body, field)[0]
             if metadata > 1024:
-                self._fail('metadata_budget', field)
+                self.abort('metadata_budget', at(field))
+        payload = 0
         if tag == 2:
-            bits = U32.unpack_from(self.body, 16)[0]
+            bits = U32.unpack_from(body, 16)[0]
             if bits > 131072:
-                self._fail('bit_budget', 16)
-            payload = (bits + (7 if self.form == 'raw' else 8)) // 8
-        self.expected = header + metadata + payload + (0 if self.form == 'raw' else 4)
-        if self.expected > BODY_LIMIT:
-            self._fail('record_budget', 0)
-        if self.declared is not None and self.declared != self.expected:
-            self.abort('length', self.positions[0] - 4)
+                self.abort('bit_budget', at(16))
+            payload = (bits + (7 if form == 'raw' else 8)) // 8
+        expected = header + metadata + payload + (0 if form == 'raw' else 4)
+        if expected > BODY_LIMIT:
+            self.abort('record_budget', at(0))
+        return expected
 
-    def _fail(self, category, index):
-        self.abort(category, self.positions[index])
+    def _pump_flat(self, form):
+        """One raw record or one length-framed body (1:1 physical mapping)."""
+        buf = self._in
+        if not buf:
+            return False
+        base = self.offset
+        tag = buf[0]
+        header = HEAD.get(tag)
+        if header is None:
+            self.abort('tag', base)
+        if form == 'length' and self.declared < header + 4:
+            self.abort('length', self.prefix_abs)
+        if len(buf) < header:
+            return False
+        expected = self._measure(buf, header, form, lambda i, base=base: base + i)
+        if form == 'length':
+            if self.declared != expected:
+                self.abort('length', self.prefix_abs)
+            need = self.declared
+        else:
+            need = expected
+        if len(buf) < need:
+            return False
+        body = bytes(buf[:need])
+        self._commit(body, None, base, form)
+        self._drop(need)
+        if self.ended:
+            self.phase = self.P_DONE
+        elif form == 'length':
+            self.phase = self.P_LENPREF
+        return True
 
-    def _metadata(self, start, length):
+    def _pump_start(self):
+        """Tight stateful AUS1 de-stuff scan for one record."""
+        buf = self._in
+        base = self.offset
+        body = self._sbody
+        coords = self._scoords
+        body_append = body.append
+        coord_append = coords.append
+        head_get = HEAD.get
+        si = self._ssi
+        zeros = self._sz
+        escape = self._sesc
+        physical = self._sphys
+        expected = self._sexp
+        header = self._sheader
+        count = len(body)
+        nbuf = len(buf)
+        while si < nbuf:
+            pos = base + si
+            byte = buf[si]
+            si += 1
+            if physical == 2 * BODY_LIMIT:
+                self.abort('physical_budget', pos)
+            physical += 1
+            if escape:
+                if byte > 3:
+                    self.abort('stuffing', pos)
+                escape = False
+            elif zeros == 2 and byte <= 3:
+                if byte != 3:
+                    self.abort('stuffing', pos)
+                escape = True
+                zeros = 0
+                continue
+            zeros = zeros + 1 if byte == 0 else 0
+            body_append(byte)
+            coord_append(pos)
+            count += 1
+            if count == 1:
+                header = head_get(body[0])
+                if header is None:
+                    self.abort('tag', pos)
+                self._sheader = header
+            if count == header:
+                expected = self._measure(body, header, 'start', coords.__getitem__)
+                self._sexp = expected
+            if expected is not None and count == expected:
+                record_body = bytes(body)
+                record_coords = coords
+                physical_end = si
+                self._commit(record_body, record_coords, record_coords[0], 'start')
+                self._drop(physical_end)
+                self._begin_start_scan()
+                self.phase = self.P_DONE if self.ended else self.P_DELIM
+                return True
+        self._ssi = si
+        self._sz = zeros
+        self._sesc = escape
+        self._sphys = physical
+        self._sexp = expected
+        self._sheader = header
+        return False
+
+    # ------------------------------------------------------------- semantics
+
+    def _metadata(self, body, at, start, length):
         count = 0
 
         def scan(cursor, end, depth):
             nonlocal count
             while cursor < end:
                 if end - cursor < 3:
-                    self._fail('tlv_bounds', cursor)
-                tag, size = struct.unpack_from('<BH', self.body, cursor)
+                    self.abort('tlv_bounds', at(cursor))
+                tag, size = struct.unpack_from('<BH', body, cursor)
                 value = cursor + 3
                 if size > end - value:
-                    self._fail('tlv_bounds', cursor + 1)
+                    self.abort('tlv_bounds', at(cursor + 1))
                 count += 1
                 if count > 64:
-                    self._fail('tlv_budget', cursor)
+                    self.abort('tlv_budget', at(cursor))
                 if tag == 2:
                     if size == 0 or depth == 4:
-                        self._fail('tlv_nested', cursor)
+                        self.abort('tlv_nested', at(cursor))
                     scan(value, value + size, depth + 1)
                 elif tag != 1:
-                    self._fail('tlv_tag', cursor)
+                    self.abort('tlv_tag', at(cursor))
                 cursor = value + size
 
         scan(start, start + length, 1)
 
-    def _reference(self, offset):
-        ident, version = struct.unpack_from('<HH', self.body, offset)
+    def _reference(self, body, at, offset):
+        ident, version = struct.unpack_from('<HH', body, offset)
         if not (ident or version):
             return -1, 0
         if not ident:
-            self._fail('reference', offset)
+            self.abort('reference', at(offset))
         if not version or (ident, version) not in self.closures:
-            self._fail('reference', offset + 2)
+            self.abort('reference', at(offset + 2))
         return self.closures[ident, version]
 
-    def _commit(self):
-        body = bytes(self.body)
+    def _commit(self, body, coords, base, form):
+        def at(index):
+            return coords[index] if coords is not None else base + index
+
         tag = body[0]
-        on_wire = self.form != 'raw'
+        on_wire = form != 'raw'
         raw = body[:-4] if on_wire else body
         expanded = body if on_wire else raw
         if on_wire and zlib.crc32(raw) != U32.unpack_from(body, len(raw))[0]:
-            self._fail('crc', len(raw))
+            self.abort('crc', at(len(raw)))
         if tag == 1:
             ident, version, _, _, length = struct.unpack_from('<5H', raw, 1)
-            self._metadata(11, length)
+            self._metadata(body, at, 11, length)
             if not ident:
-                self._fail('definition_id', 1)
+                self.abort('definition_id', at(1))
             if version != self.versions.get(ident, 0) + 1:
-                self._fail('version', 3)
+                self.abort('version', at(3))
             if self.definitions == 128 or (ident not in self.versions and len(self.versions) == 32):
-                self._fail('definition_budget', 1)
-            depth, total = self._reference(5)
+                self.abort('definition_budget', at(1))
+            depth, total = self._reference(body, at, 5)
             if depth == 8 or total + length > 8192:
-                self._fail('closure_budget', 5)
+                self.abort('closure_budget', at(5))
         elif tag == 2:
             kind, _, _, _, length, bits = struct.unpack_from('<BqHHHI', raw, 1)
             remainder = bits % 8
             if on_wire:
                 stop = 128 >> remainder
                 if raw[-1] & (2 * stop - 1) != stop:
-                    self._fail('bit_tail', len(raw) - 1)
+                    self.abort('bit_tail', at(len(raw) - 1))
                 raw = raw[:-1] + bytes([raw[-1] ^ stop]) if remainder else raw[:-1]
             elif remainder:
                 stop = 128 >> remainder
                 if raw[-1] & (2 * stop - 1):
-                    self._fail('bit_tail', len(raw) - 1)
+                    self.abort('bit_tail', at(len(raw) - 1))
                 expanded = raw[:-1] + bytes([raw[-1] | stop])
             else:
                 expanded = raw + b'\x80'
-            self._metadata(20, length)
+            self._metadata(body, at, 20, length)
             if not 1 <= kind <= 31:
-                self._fail('unit_type', 1)
+                self.abort('unit_type', at(1))
             if self.units == 2048:
-                self._fail('unit_budget', 0)
-            self._reference(10)
+                self.abort('unit_budget', at(0))
+            self._reference(body, at, 10)
         else:
             definitions, units = struct.unpack_from('<II', raw, 1)
             if definitions != self.definitions:
-                self._fail('counts', 1)
+                self.abort('counts', at(1))
             if units != self.units:
-                self._fail('counts', 5)
+                self.abort('counts', at(5))
         if not on_wire:
             expanded += U32.pack(zlib.crc32(expanded))
         if self.receiver is not None:
             try:
-                self.receiver(Record(raw, expanded, self.positions[0]))
+                self.receiver(Record(raw, expanded, at(0)))
             except PacketError as error:
                 self.abort(error.category, error.offset)
             except BaseException:
-                self.abort('callback', self.positions[0])
+                self.abort('callback', at(0))
             if self.error is not None:
                 self._raise_failure()
         self.digest.update(raw)
